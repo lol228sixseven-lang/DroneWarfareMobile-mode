@@ -1,0 +1,253 @@
+name: Drone Warfare Mobile
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+
+      - name: Create mod
+        run: |
+          mkdir -p src/main/java/mobile/drone
+          mkdir -p src/main/resources
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven {
+                      url = 'https://maven.fabricmc.net/'
+                  }
+                  gradlePluginPortal()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = 'DroneWarfareMobile'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version '1.14-SNAPSHOT'
+          }
+
+          version = '0.1'
+          group = 'mobile.drone'
+
+          repositories {
+              mavenCentral()
+          }
+
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.18.4'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.1+1.21.11'
+          }
+
+          java {
+              toolchain {
+                  languageVersion = JavaLanguageVersion.of(21)
+              }
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+              options.release = 21
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "dronewarfare",
+            "version": "0.1",
+            "name": "Drone Warfare Mobile",
+            "description": "Игровые дроны для Minecraft",
+            "environment": "*",
+            "entrypoints": {
+              "main": [
+                "mobile.drone.DroneMod"
+              ]
+            },
+            "depends": {
+              "fabricloader": ">=0.18.4",
+              "minecraft": "1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+
+          cat > src/main/java/mobile/drone/DroneMod.java <<'EOF'
+          package mobile.drone;
+
+          import net.fabricmc.api.ModInitializer;
+          import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+          import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+          import net.minecraft.core.BlockPos;
+          import net.minecraft.core.particles.ParticleTypes;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.server.level.ServerLevel;
+          import net.minecraft.server.level.ServerPlayer;
+          import net.minecraft.world.item.Items;
+          import net.minecraft.world.phys.Vec3;
+
+          import java.util.HashMap;
+          import java.util.Map;
+          import java.util.UUID;
+
+          public class DroneMod implements ModInitializer {
+
+              private static final Map<UUID, Drone> drones =
+                  new HashMap<>();
+
+              private static class Drone {
+                  Vec3 position;
+                  int battery = 1200;
+                  ServerLevel world;
+
+                  Drone(Vec3 position, ServerLevel world) {
+                      this.position = position;
+                      this.world = world;
+                  }
+              }
+
+              @Override
+              public void onInitialize() {
+
+                  System.out.println(
+                      "Drone Warfare Mobile 0.1 loaded!"
+                  );
+
+                  ServerTickEvents.END_WORLD_TICK.register(
+                      DroneMod::tick
+                  );
+
+                  ServerPlayConnectionEvents.DISCONNECT.register(
+                      (handler, server) ->
+                          drones.remove(handler.player.getUUID())
+                  );
+              }
+
+              private static void tick(ServerLevel world) {
+
+                  for (ServerPlayer player : world.players()) {
+
+                      UUID id = player.getUUID();
+
+                      if (!player.isAlive() ||
+                          !player.getMainHandItem().is(Items.SPYGLASS)) {
+                          drones.remove(id);
+                          continue;
+                      }
+
+                      Drone drone = drones.get(id);
+
+                      if (drone == null || drone.world != world) {
+                          drone = new Drone(
+                              player.getEyePosition()
+                                  .add(player.getLookAngle().scale(2)),
+                              world
+                          );
+
+                          drones.put(id, drone);
+
+                          player.sendSystemMessage(
+                              Component.literal(
+                                  "§a[FPV] Дрон активирован!"
+                              )
+                          );
+                      }
+
+                      if (drone.battery <= 0) {
+                          player.displayClientMessage(
+                              Component.literal(
+                                  "§cАккумулятор разряжен"
+                              ), true
+                          );
+                          continue;
+                      }
+
+                      if (player.isUsingItem()) {
+                          Vec3 next = drone.position.add(
+                              player.getLookAngle().scale(0.25)
+                          );
+
+                          BlockPos block = BlockPos.containing(next);
+
+                          if (world.hasChunkAt(block)
+                              && world.getBlockState(block).isAir()
+                              && next.distanceTo(player.position()) < 48) {
+                              drone.position = next;
+                          }
+                      }
+
+                      drone.battery--;
+
+                      double x = drone.position.x;
+                      double y = drone.position.y;
+                      double z = drone.position.z;
+
+                      if (world.getGameTime() % 3 == 0) {
+
+                          for (int a = -1; a <= 1; a += 2) {
+                              for (int b = -1; b <= 1; b += 2) {
+
+                                  world.sendParticles(
+                                      ParticleTypes.END_ROD,
+                                      x + a * 0.28,
+                                      y,
+                                      z + b * 0.28,
+                                      1, 0, 0, 0, 0
+                                  );
+                              }
+                          }
+                      }
+
+                      if (world.getGameTime() % 10 == 0) {
+
+                          int distance = (int) drone.position
+                              .distanceTo(player.position());
+
+                          int charge = drone.battery / 12;
+
+                          player.displayClientMessage(
+                              Component.literal(
+                                  "§aFPV-01 §f| §eЗаряд: "
+                                  + charge
+                                  + "% §f| §bРасстояние: "
+                                  + distance
+                                  + " м"
+                              ), true
+                          );
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build Minecraft Mod
+        run: gradle build --no-daemon
+
+      - name: Download Mod
+        uses: actions/upload-artifact@v4
+        with:
+          name: DroneWarfareMobile-0.1
+          path: build/libs/*.jar
+          if-no-files-found: error
